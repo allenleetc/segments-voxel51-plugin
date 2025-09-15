@@ -19,6 +19,8 @@ import segments.typing
 from pyquaternion import Quaternion
 from scipy.spatial.transform import Rotation
 from segments import SegmentsClient, SegmentsDataset
+from segments.typing import PointcloudSequenceCuboidFrame, PointcloudSequenceCuboidLabelAttributes
+
 
 SEGMENTS_FRONTEND_URL = "https://app.segments.ai"
 SEGMENTS_METADATA_KEY = "segments_metadata"
@@ -362,6 +364,58 @@ class RequestAnnotations(foo.Operator):
                     elif "polyline" in self.upload_label_type:
                         client.add_label(sample.segments_uuid, "ground-truth", {'format_version': '0.1', 'annotations': annotations})
 
+    def upload_selected_label_field_sequence(self, client, ctx, dataset_view, task_type):
+        cat_map = self.cat_map
+        label_field_name = ctx.params["label_field"]
+        
+        view_dyn_group = dataset_view
+        
+        '''
+        for scene in v.iter_dynamic_groups():
+        print(scene)
+        for ig in scene.iter_groups():
+            print(ig.keys())
+        '''
+         
+        PCD_SLICE = 'LIDAR_TOP' # XXX
+                
+        for scene in view_dyn_group.iter_dynamic_groups():
+            frames = []
+            for group_dict in scene.iter_groups():
+                pcd_sample = group_dict[PCD_SLICE]
+                
+                # list of Detection objects for this (scene,sample)
+                label_list = self._fetch_fo_label_iterable(pcd_sample, label_field_name)
+                if label_list is None:
+                    continue
+                
+                assert "3d" in self.upload_label_type
+
+                det_idx = 0
+                annotations = []
+                for single_label in label_list:
+                    if single_label.label not in cat_map:
+                        continue
+                    # XXX This track ID wont be right if Instance() objects or .index fields are populated
+                    anno, det_idx = self._fetch_fo_label_points_3d(single_label, det_idx + 1, cat_map)
+                    annotations.extend(anno)
+                
+                pcscf = PointcloudSequenceCuboidFrame(annotations=annotations,format_version="0.2")
+                frames.append(pcscf)
+                
+            pcscla = PointcloudSequenceCuboidLabelAttributes(frames=frames,format_version="0.2")
+            # assume all samples in the scene share the same segments_uuid
+            client.add_label(pcd_sample.segments_uuid, "ground-truth", pcscla)
+                
+                 
+            '''
+            if len(annotations) > 0:
+                if "detection" in self.upload_label_type:
+                    client.add_label(pcd_sample.segments_uuid, "ground-truth", {'format_version': '0.2', 'annotations': annotations})
+                elif "polyline" in self.upload_label_type:
+                    client.add_label(pcd_sample.segments_uuid, "ground-truth", {'format_version': '0.1', 'annotations': annotations})
+            '''
+
     def _check_types_get_upload_label_type(self, dataset_view, label_field_name, task_type):
         if task_type in (SegmentsDatasetType.BBOXES.value, SegmentsDatasetType.POINTCLOUD_CUBOID.value):
             if label_field_name in dataset_view.get_field_schema(embedded_doc_type=fo.Detections):
@@ -389,6 +443,18 @@ class RequestAnnotations(foo.Operator):
                 raise ValueError(
                     f"Label field '{label_field_name}' is not a valid Polylines field"
                 )
+        elif task_type in (SegmentsDatasetType.POINTCLOUD_CUBOID_SEQUENCE.value,):        
+            if label_field_name in dataset_view.get_field_schema(embedded_doc_type=fo.Detections):
+                self.upload_label_type = UploadLabelType.DETECTIONS_3D
+            elif label_field_name in dataset_view.get_field_schema(embedded_doc_type=fo.Detection):
+                self.upload_label_type = UploadLabelType.DETECTION_3D
+            else:
+                raise ValueError(
+                    f"Label field '{label_field_name}' is not a valid Detections field"
+                )
+            
+            assert dataset_view.media_type in ("group","point-cloud")
+            
         else:
             raise ValueError(
                 f"Upload of labels of type {task_type} not supported through the plugin"
@@ -433,8 +499,14 @@ class RequestAnnotations(foo.Operator):
         task_type = SegmentsDatasetType(dataset.task_type)
         upload_dataset(client, dataset_view, dataset.full_name, task_type, ctx)
         if label_field_name is not None:
-            self.upload_selected_label_field(client, ctx, dataset_view, task_type)
-
+            if dataset.task_type in (
+                SegmentsDatasetType.POINTCLOUD_CUBOID_SEQUENCE.value,
+                SegmentsDatasetType.POINTCLOUD_VECTOR_SEQUENCE.value,
+            ):
+                self.upload_selected_label_field_sequence(client, ctx, dataset_view, task_type)            
+            else:
+                self.upload_selected_label_field(client, ctx, dataset_view, task_type)
+    
         url = urljoin(SEGMENTS_FRONTEND_URL, dataset.full_name)
         return {"segments_dataset": dataset.full_name, "url": url}
 
